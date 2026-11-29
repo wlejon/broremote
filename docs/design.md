@@ -834,7 +834,7 @@ cancellation reads "not reported" (virtual devices offer none).
 
 ## The bro side (not in this repo)
 
-bro links broremote under `BRO_WITH_REMOTE`. A small host adapter in bro
+bro links broremote on Linux and Windows. A small host adapter in bro
 submits each composited frame from the KMS presenter (the scanout buffer is a
 GBM dmabuf already, with its render-done fence) as soon as its GPU work is
 done, before the page flip, while `wants_frames()` is true,
