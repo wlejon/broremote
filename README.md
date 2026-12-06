@@ -1,108 +1,93 @@
 # broremote
 
-Remote desktop as a reusable C++20 library: a host submits its composited
-frames, broremote encodes them on the GPU and streams them to viewers, and
-viewers send keyboard and pointer input back. Transport security is ssh's: the
-server listens only on a local socket (a named pipe on Windows), and a remote viewer reaches it through
+Remote desktop as a reusable C++20 library: a host submits composited frames,
+`broremote` encodes them on the GPU and streams them to viewers, and viewers
+send keyboard and pointer input back. Transport security is SSH's: the server
+listens only on a local socket (named pipe on Windows), reached via
 `ssh host broremote proxy`.
 
-In the [bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md),
-broremote remotes helm, the desktop shell. It does not depend on bro or bronze.
-Its codecs are [brovideo](../brovideo)'s (hardware encode and decode: VA-API
-on Linux, Media Foundation on Windows, and the Raw codec everywhere);
-broremote keeps the remoting policy around them: which codec a session
-uses, when to send a keyframe, and when to encode at all.
-
-[docs/design.md](docs/design.md) is the design and the contract between the
-parts; [docs/protocol.md](docs/protocol.md) is the wire catalogue.
+Part of the **[bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md)**,
+remoting `helm` without depending on `bro` or `bronze`. Codecs come from
+[brovideo](https://github.com/wlejon/brovideo) (VA-API, Media Foundation, Raw);
+`broremote` owns codec selection, keyframes, and pacing.
 
 ## Status
 
 | Part | State |
 |------|-------|
 | Wire primitives, protocol, streams (local socket, ssh child, stdio) | done, tested on Windows and Linux |
-| Server (I/O + encode threads, ack window, keyframes, input, cursor) and Client | done, tested on Windows and Linux |
-| `broremote proxy`, `serve-test`, `codecs`, `encode`, `record`, `probe` | done |
-| Codecs: Raw, VA-API encode (HEVC default, H.264, AV1), Media Foundation decode | in brovideo |
-| `ViewerSession` (the viewer minus its window) and `bro.remote.connect` (protocol 1.4: relative motion, pointer lock) | done; bro's `<remoteview>` and helmapps' remote app show it; `broremote probe` runs it with no window for scripted checks |
-| Audio lane (1.3): raw PCM both ways; the viewer's mic is a PipeWire source on the host, the host's output plays on the viewer (WASAPI) | done, tested Windows to Linux |
-| Text (1.6): the host's control commands over a text-only session or a session's `text` lane (`TextClient`, `session.request()`) | done; bro's `bro-ctl --remote` drives helm with it |
-| bro host adapter (in bro, Linux/Windows) | done (helm `--remote`) |
+| Server (I/O + encode threads, ack window, keyframes, input, cursor) & Client | done, tested on Windows and Linux |
+| CLI tools: `broremote proxy`, `serve-test`, `codecs`, `encode`, `record`, `probe` | done |
+| Codecs: Raw, VA-API encode (HEVC default, H.264, AV1), Media Foundation decode | in `brovideo` |
+| `ViewerSession` & `bro.remote.connect` (1.4: relative motion, pointer lock) | done (`<remoteview>`, `broremote probe`) |
+| Audio lane (1.3): bidirectional raw PCM (PipeWire host <-> WASAPI viewer) | done, tested Windows to Linux |
+| Text lane (1.6): control commands over text-only or `text` lane (`TextClient`, `session.request()`) | done (`bro-ctl --remote`) |
+| `bro` host adapter (Linux / Windows) | done (`helm --remote`) |
 
-Measured: the halo's 1920x1080 test pattern at 60 fps over ssh to a Windows
-viewer runs at 60 fps with 2-3 ms decode and 2.5-3.5 ms from packet to
-screen (docs/design.md has the details).
+Measured: 1920x1080 at 60 fps over SSH to a Windows viewer runs at 60 fps with
+2–3 ms decode and 2.5–3.5 ms packet-to-screen (see [docs/design.md](docs/design.md)).
+
+## Trying It
+
+```bash
+# Host (Linux with VA-API; use --codec raw --size 1280x720 locally anywhere)
+broremote serve-test --codec h264 --size 1920x1080
+
+# Scripted viewer checks with no window (use `bro remote HOST` for a live window)
+broremote probe --ssh HOST --frames 600 --check-pattern --dump-png last.png
+broremote probe --ssh HOST --ssh-command "~/broremote/build/broremote proxy" --frames 60
+broremote probe --ssh HOST --stats --seconds 10
+broremote probe --socket default --frames 60          # local server
+broremote codecs                                      # available encoders/decoders
+broremote record --ssh HOST --frames 60 --out s.h264  # capture stream
+```
+
+End-to-end latency (host: `broremote serve-test --codec hevc --size 1920x1080 --latency --socket lat`):
+```bash
+broremote probe --ssh HOST --socket lat --latency-test 100
+```
+
+- **Transport & sockets**: Linux sockets live at
+  `$XDG_RUNTIME_DIR/broremote/<name>.sock` (0600 in a 0700 dir, same-user peer
+  check; `--socket NAME`, default `default`). Windows test hosts use
+  `\\.\pipe\broremote-<SID>-<name>` (same-user ACL).
+- **Input lane & SSH**: Input uses a second connection (protocol 1.2) so it
+  never queues behind video (`--no-input-lane` disables it). On Windows,
+  `broremote` uses system OpenSSH by default because Git's MSYS `ssh` adds ~5 ms
+  per input event.
 
 ## Building
 
-The core needs a C++20 compiler, CMake 3.24, and two siblings: brolink, the
-local IPC and ssh transport, and brovideo (which on Linux brings brodmabuf).
-A plain `git clone` is enough: there are no submodules. Each sibling is a
-`bro_dependency()` pin in `CMakeLists.txt` (`cmake/bro_deps.cmake`): an
-existing target wins, then a working tree at `../<name>`, then the pinned
-commit, fetched at configure (override with
-`-DFETCHCONTENT_SOURCE_DIR_<NAME>=<path>`). Which codecs are built is
-brovideo's choice (`BROVIDEO_WITH_VAAPI`, on on Linux when libva is found;
-`BROVIDEO_WITH_MF`, on on Windows).
+Requires CMake 3.24+ and a C++20 compiler. Siblings (`brolink` and `brovideo`,
+which brings `brodmabuf` on Linux) resolve automatically via `bro_dependency()`
+(`../<name>` or fetched at configure; override with
+`-DFETCHCONTENT_SOURCE_DIR_<NAME>=<path>`).
 
-Windows (Visual Studio 2022; one build dir, the config picked at build time):
 ```bash
-cmake -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release
-```
-
-Linux:
-```bash
+# Linux
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build
 ```
 
-Options: `BROREMOTE_BUILD_TESTS` (on; only for a top-level build),
-`BROREMOTE_BUILD_TOOLS` (on), `BROREMOTE_ENABLE_API` (off; the
-`bro.remote` JavaScript binding, which bro turns on; it adds bronze and,
-through it, brass, the same way). Nothing here opens a window: the viewer
-with a display is bro's `<remoteview>` (helmapps' remote app).
-
-Tests use ffmpeg as an oracle when it is on PATH (never linked).
-
-## Trying it
-
-On the host (Linux with VA-API):
-```bash
-broremote serve-test --codec h264 --size 1920x1080   # a server fed a moving test pattern
-```
-To watch and drive it, use bro's viewer (`bro remote HOST`, from
-helmapps). For scripted checks, `broremote probe` is the same viewer
-session with no window:
-```bash
-broremote probe --ssh HOST --frames 600 --check-pattern --dump-png last.png    # runs `ssh -T HOST broremote proxy`
-broremote probe --ssh HOST --ssh-command "~/broremote/build/broremote proxy" --frames 60   # not on PATH there
-broremote probe --ssh HOST --stats --seconds 10      # where each second's frames spent their time
-```
-Latency, end to end (host: `broremote serve-test --codec hevc --size 1920x1080 --latency --socket lat`):
-```bash
-broremote probe --ssh HOST --socket lat --latency-test 100   # key press -> picture, with the breakdown
-```
-On Windows the viewer runs the system's own OpenSSH by default: Git's MSYS
-ssh, often first on a shell's PATH, adds about 5 ms to every input event.
-Elsewhere:
-```bash
-broremote serve-test --codec raw --size 1280x720     # Raw works everywhere, locally
-broremote probe --socket default --frames 60         # a local server
-broremote codecs                                      # what this build can encode and decode, and how
-broremote record --ssh HOST --frames 60 --out s.h264  # capture what a server sends
+```powershell
+# Windows (Visual Studio 2022)
+cmake -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
 ```
 
-The server's socket is `$XDG_RUNTIME_DIR/broremote/<name>.sock` (mode 0600 in
-a 0700 directory, peers checked to be the same user); `--socket NAME` picks
-the name, `default` by default. Windows hosts too, on a named pipe
-`\\.\pipe\broremote-<SID>-<name>` that only the same user can open, but that
-is for tests and development: the real host is bro on Linux.
+- **Options**: `BROREMOTE_BUILD_TESTS` (on top-level), `BROREMOTE_BUILD_TOOLS`
+  (on), `BROREMOTE_ENABLE_API` (off; `bro.remote` JS binding adding `bronze` /
+  `brass`). Codecs follow `brovideo` (`BROVIDEO_WITH_VAAPI`, `BROVIDEO_WITH_MF`).
+- **Tests**: Use `ffmpeg` on `PATH` as an oracle when present (never linked).
+  No viewer window lives here; `bro`'s `<remoteview>` renders the UI.
 
-Input goes on a connection of its own (protocol 1.2's input lane), so it
-never waits behind video: with `--ssh` the viewer runs a second ssh for it.
-`--no-input-lane` sends it on the one connection instead.
+## Documentation
 
-MIT licensed.
+- [Design & Architecture](docs/design.md) — system contract, latency measurements, and component roles.
+- [Wire Protocol Catalogue](docs/protocol.md) — framing, lanes, and message specifications.
+
+## License
+
+[MIT](LICENSE)
