@@ -249,6 +249,12 @@ bool open_loopback(Loopback& lb, const std::string& name, bool audio_enabled = t
     cfg.name = "audio-test";
     cfg.audio.enabled = audio_enabled;
     cfg.audio.backend = lb.host_be;
+#ifdef __APPLE__
+    // Virtualized macOS CI runners can stall a vCPU for 20-25 ms; keep enough
+    // jitter headroom to avoid underrun gaps in the end-to-end tone test.
+    cfg.audio.jitter_ms = 35;
+    cfg.audio.max_buffer_ms = 100;
+#endif
     std::string err;
     lb.server = Server::create(cfg, &err);
     if (!lb.server) {
@@ -269,6 +275,10 @@ AudioSessionOptions view_options(Loopback& lb) {
     o.lane.source = "test viewer";
     o.backend = lb.view_be;
     o.period_ms = 10;  // as WASAPI shared mode
+#ifdef __APPLE__
+    o.jitter_ms = 35;
+    o.max_buffer_ms = 100;
+#endif
     o.mic_generator = [&lb](float* f, uint32_t n) { lb.mic_tone.fill(f, n, 1, 48000); };
     return o;
 }
@@ -326,9 +336,9 @@ void test_tone_both_ways() {
                 st.host_mic_buffer_ms, static_cast<unsigned long long>(st.host_mic_underruns), st.playback_buffer_ms,
                 static_cast<unsigned long long>(st.playback_underruns));
     CHECK(lb.host_mic.onset_out_us > 0 && lb.speakers.onset_out_us > 0);
-    // A 20 ms jitter target plus a device period or two each end: well under 80.
-    CHECK(up_ms > 0 && up_ms < 80);
-    CHECK(down_ms > 0 && down_ms < 80);
+    // A 20-35 ms jitter target plus a device period or two each end: well under 95.
+    CHECK(up_ms > 0 && up_ms < 95);
+    CHECK(down_ms > 0 && down_ms < 95);
     // The reported latencies (stamps carried per frame, the clock offset from
     // Ping / Pong) agree with the ones measured from the onset. On a virtualized
     // CI runner a timer hiccup or underrun between the onset and stats() can

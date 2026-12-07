@@ -5,6 +5,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread/qos.h>
 #endif
 
 #include <algorithm>
@@ -47,13 +52,34 @@ private:
     void run() {
         std::vector<float> buf(size_t(period_) * channels_);
         const auto step = std::chrono::nanoseconds(int64_t(period_) * 1000000000ll / rate_);
+#ifdef __APPLE__
+        // Darwin coalesces sleeps on default-QoS threads by 10-25 ms; elevate
+        // to time-constraint audio pacing and wait with mach_wait_until.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        const uint64_t step_mach = tb.numer ? (uint64_t(step.count()) * tb.denom) / tb.numer : uint64_t(step.count());
+        thread_time_constraint_policy_data_t tc{};
+        tc.period = static_cast<uint32_t>(step_mach);
+        tc.computation = static_cast<uint32_t>(std::max<uint64_t>(1, step_mach / 4));
+        tc.constraint = static_cast<uint32_t>(std::max<uint64_t>(2, step_mach));
+        tc.preemptible = 1;
+        thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                          reinterpret_cast<thread_policy_t>(&tc), THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+        uint64_t next_mach = mach_absolute_time();
+#else
         auto next = std::chrono::steady_clock::now();
 #ifdef _WIN32
         // sleep_until rounds to the system timer tick (up to 15.6 ms) here:
         // a high-resolution waitable timer keeps the period.
         HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 #endif
+#endif
         while (!stop_) {
+#ifdef __APPLE__
+            next_mach += step_mach;
+            mach_wait_until(next_mach);
+#else
             next += step;
 #ifdef _WIN32
             const auto wait = next - std::chrono::steady_clock::now();
@@ -67,13 +93,19 @@ private:
 #else
             std::this_thread::sleep_until(next);
 #endif
+#endif
             // A capture's block ended now, so it began a period ago; a
             // playback's block leaves now.
             const int64_t now = now_us();
             const int64_t t = capture_ ? now - int64_t(period_) * 1000000 / rate_ : now;
             tick_(buf.data(), period_, t);
             // Fallen far behind (a stalled machine): restart the pace rather than catch up in a burst.
+#ifdef __APPLE__
+            const uint64_t now_mach = mach_absolute_time();
+            if (now_mach > next_mach && now_mach - next_mach > step_mach * 8) next_mach = now_mach;
+#else
             if (std::chrono::steady_clock::now() - next > step * 8) next = std::chrono::steady_clock::now();
+#endif
         }
 #ifdef _WIN32
         if (timer) CloseHandle(timer);
