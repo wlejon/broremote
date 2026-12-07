@@ -67,32 +67,31 @@ src/audio/      audio.cpp; device_pipewire.cpp (Linux), device_wasapi.cpp
 src/server_audio.cpp  the host's side of the audio lanes
 src/api/        broremote_api, the bronze JavaScript binding (bro.remote):
                 api.cpp (hosting), viewer_api.cpp (bro.remote.connect)
-tools/          broremote (CLI: proxy, serve-test, codecs, encode, record,
-                probe, tone, wav-info, mic-check, audio-devices),
-                probe (a ViewerSession with no window, for scripted checks),
-                connect (the --ssh/--socket target, shared), test_pattern,
-                picture (decoded pictures to RGBA, PSNR), png
+tools/          broremote_cli (`broremote`): broremote.cpp (CLI: proxy,
+                serve-test, codecs, encode, record, probe, tone, wav-info,
+                mic-check, audio-devices), connect.cpp/.h (shared --ssh/--socket
+                target), test_pattern.cpp/.h, probe.cpp/.h (headless
+                ViewerSession checks), png.cpp/.h, and header-only picture.h
 tests/          ctest suite
 ```
 
 Nothing in broremote opens a window: it is a library plus a headless CLI.
 The viewer with a display is bro's `<remoteview>` over `bro.remote.connect`
-(helmapps' remote app); an SDL viewer, `broremote-view`, came first and was
-removed once that one matched it (its scripted modes are `broremote probe`).
+(helmapps' remote app), while scripted viewer checks run via `broremote probe`.
 
 CMake target `broremote` (alias `broremote::broremote`). Options:
-`BROREMOTE_BUILD_TESTS`, `BROREMOTE_BUILD_TOOLS`,
-`BROREMOTE_ENABLE_API` (off; bro turns it on: builds
-`broremote_api` and its test against bronze, below). Which codecs exist is
-brovideo's build (`BROVIDEO_WITH_VAAPI`, auto on Linux when libva is found;
-`BROVIDEO_WITH_MF`, on for Windows) and brovideo's run-time probe
-(`brovideo::capabilities()`), so the codec lists the server and viewer offer
-are honest on a box without the hardware.
+`BROREMOTE_BUILD_TESTS`, `BROREMOTE_BUILD_TOOLS`, `BROREMOTE_PIPEWIRE` (Linux,
+on when `libpipewire-0.3` is found), `BROREMOTE_ENABLE_API` (off; bro turns it
+on: builds `broremote_api` and its test against bronze, below). Which codecs
+exist is brovideo's build (`BROVIDEO_WITH_VAAPI`, auto on Linux when libva is
+found; `BROVIDEO_WITH_MF`, on for Windows; `BROVIDEO_WITH_VT`, on for macOS)
+and brovideo's run-time probe (`brovideo::capabilities()`), so the codec lists
+the server and viewer offer are honest on a box without the hardware.
 
 Dependencies resolve by the ecosystem convention, cmake/bro_deps.cmake
-(existing target, then the `../<name>` working tree, then the commit pinned in
-CMakeLists.txt, fetched at configure). brovideo is required (on Linux it
-brings brodmabuf in turn), and so is brolink.
+(existing target, then the `../<name>` working tree, then the head of the
+dependency's `main` branch, fetched at configure). brovideo is required (on
+Linux it brings brodmabuf in turn), and so is brolink.
 
 The C runtime: a top-level MSVC build links the CRT statically, so
 `broremote.exe` needs no VC++ runtime. With `BROREMOTE_ENABLE_API` the
@@ -764,9 +763,8 @@ the on-screen swatches are exact.
 
 Windows (RTX 4090, 360 Hz display) to the halo's `serve-test --latency
 --size 1920x1080 --codec hevc --fps 60` over ssh on the LAN, 100 probes,
-key press to the answering picture presented (mean / p90 / max, ms), with
-the SDL viewer (`broremote-view`, removed since; its probes are
-`broremote probe`'s):
+key press to the answering picture presented (mean / p90 / max, ms), measured
+with the same probe pipeline used by `broremote probe`:
 
 | Setup | scrolling pattern | desktop content |
 |---|---|---|

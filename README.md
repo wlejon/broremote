@@ -8,7 +8,8 @@ listens only on a local socket (named pipe on Windows), reached via
 
 Part of the **[bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md)**,
 remoting `helm` without depending on `bro` or `bronze`. Codecs come from
-[brovideo](https://github.com/wlejon/brovideo) (VA-API, Media Foundation, Raw);
+[brovideo](https://github.com/wlejon/brovideo) (VA-API encode/decode, Media
+Foundation encode/decode, VideoToolbox encode/decode, and Raw);
 `broremote` owns codec selection, keyframes, and pacing.
 
 ## Status
@@ -17,8 +18,8 @@ remoting `helm` without depending on `bro` or `bronze`. Codecs come from
 |------|-------|
 | Wire primitives, protocol, streams (local socket, ssh child, stdio) | done, tested on Windows and Linux |
 | Server (I/O + encode threads, ack window, keyframes, input, cursor) & Client | done, tested on Windows and Linux |
-| CLI tools: `broremote proxy`, `serve-test`, `codecs`, `encode`, `record`, `probe` | done |
-| Codecs: Raw, VA-API encode (HEVC default, H.264, AV1), Media Foundation decode | in `brovideo` |
+| CLI tools: `broremote proxy`, `serve-test`, `codecs`, `encode`, `record`, `probe`, `tone`, `wav-info`, `mic-check`, `audio-devices` | done |
+| Codecs: Raw, VA-API (encode/decode: HEVC, H.264, AV1), Media Foundation (encode/decode: H.264, HEVC, AV1), VideoToolbox (encode/decode: H.264, HEVC) | in `brovideo` |
 | `ViewerSession` & `bro.remote.connect` (1.4: relative motion, pointer lock) | done (`<remoteview>`, `broremote probe`) |
 | Audio lane (1.3): bidirectional raw PCM (PipeWire host <-> WASAPI viewer) | done, tested Windows to Linux |
 | Text lane (1.6): control commands over text-only or `text` lane (`TextClient`, `session.request()`) | done (`bro-ctl --remote`) |
@@ -78,8 +79,10 @@ ctest --test-dir build -C Release
 ```
 
 - **Options**: `BROREMOTE_BUILD_TESTS` (on top-level), `BROREMOTE_BUILD_TOOLS`
-  (on), `BROREMOTE_ENABLE_API` (off; `bro.remote` JS binding adding `bronze` /
-  `brass`). Codecs follow `brovideo` (`BROVIDEO_WITH_VAAPI`, `BROVIDEO_WITH_MF`).
+  (on), `BROREMOTE_PIPEWIRE` (Linux, on; uses `libpipewire-0.3` when found),
+  `BROREMOTE_ENABLE_API` (off; `bro.remote` JS binding adding `bronze` /
+  `brass`). Codecs follow `brovideo` (`BROVIDEO_WITH_VAAPI`,
+  `BROVIDEO_WITH_MF`, `BROVIDEO_WITH_VT`).
 - **Tests**: Use `ffmpeg` on `PATH` as an oracle when present (never linked).
   No viewer window lives here; `bro`'s `<remoteview>` renders the UI.
 
