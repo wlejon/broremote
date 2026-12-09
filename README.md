@@ -16,8 +16,8 @@ Foundation encode/decode, VideoToolbox encode/decode, and Raw);
 
 | Part | State |
 |------|-------|
-| Wire primitives, protocol, streams (local socket, ssh child, stdio) | done, tested on Windows and Linux |
-| Server (I/O + encode threads, ack window, keyframes, input, cursor) & Client | done, tested on Windows and Linux |
+| Wire primitives, protocol, streams (local socket, ssh child, stdio) | done, tested on Linux, Windows, and macOS |
+| Server (I/O + encode threads, ack window, keyframes, input, cursor) & Client | done, tested on Linux, Windows, and macOS |
 | CLI tools: `broremote proxy`, `serve-test`, `codecs`, `encode`, `record`, `probe`, `tone`, `wav-info`, `mic-check`, `audio-devices` | done |
 | Codecs: Raw, VA-API (encode/decode: HEVC, H.264, AV1), Media Foundation (encode/decode: H.264, HEVC, AV1), VideoToolbox (encode/decode: H.264, HEVC) | in `brovideo` |
 | `ViewerSession` & `bro.remote.connect` (1.4: relative motion, pointer lock) | done (`<remoteview>`, `broremote probe`) |
@@ -34,7 +34,7 @@ Measured: 1920x1080 at 60 fps over SSH to a Windows viewer runs at 60 fps with
 # Host (Linux with VA-API; use --codec raw --size 1280x720 locally anywhere)
 broremote serve-test --codec h264 --size 1920x1080
 
-# Scripted viewer checks with no window (use `bro remote HOST` for a live window)
+# Scripted viewer checks with no window (use `helm ../helmapps/remote HOST` or `helm helm.remote HOST` for a live window)
 broremote probe --ssh HOST --frames 600 --check-pattern --dump-png last.png
 broremote probe --ssh HOST --ssh-command "~/broremote/build/broremote proxy" --frames 60
 broremote probe --ssh HOST --stats --seconds 10
@@ -59,13 +59,15 @@ broremote probe --ssh HOST --socket lat --latency-test 100
 
 ## Building
 
-Requires CMake 3.24+ and a C++20 compiler. Siblings (`brolink` and `brovideo`,
+Requires CMake 3.24+ and a C++20 compiler. Standalone `broremote` builds and
+tests on Linux, Windows, and macOS (with VideoToolbox via `brovideo`, while
+`bro`'s `remote` pack is Linux/Windows). Siblings (`brolink` and `brovideo`,
 which brings `brodmabuf` on Linux) resolve automatically via `bro_dependency()`
 (`../<name>` or fetched at configure; override with
 `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<path>`).
 
 ```bash
-# Linux
+# Linux / macOS
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build
@@ -78,7 +80,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-- **Options**: `BROREMOTE_BUILD_TESTS` (on top-level), `BROREMOTE_BUILD_TOOLS`
+- **Options**: `BROREMOTE_BUILD_TESTS` (on; built when top-level or `BRO_BUILD_TESTS=ON`), `BROREMOTE_BUILD_TOOLS`
   (on), `BROREMOTE_PIPEWIRE` (Linux, on; uses `libpipewire-0.3` when found),
   `BROREMOTE_ENABLE_API` (off; `bro.remote` JS binding adding `bronze` /
   `brass`). Codecs follow `brovideo` (`BROVIDEO_WITH_VAAPI`,
