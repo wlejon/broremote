@@ -15,6 +15,8 @@
 #include "api.h"
 #include "broremote/connect.h"
 #include "embed/embed_access.h"
+#include "embed/embed_bind.h"
+#include "embed/embed_host_class.h"
 
 #include <algorithm>
 #include <cmath>
@@ -433,12 +435,153 @@ void dispatchSession(Entry& e, const std::string& event, Value payloadIn) {
     }
 }
 
+struct ViewerSessionHandle {
+    uint32_t id = 0;
+    bool probe() noexcept {
+        Entry* e = entryById(id);
+        return e && e->session->probe();
+    }
+    bool close() noexcept {
+        const bool was = entryById(id) != nullptr;
+        destroyEntry(id);
+        return was;
+    }
+};
+
+ev::HostClass g_viewerSessionClass;
+
+ViewerSessionHandle* unwrapSession(Value self) {
+    return static_cast<ViewerSessionHandle*>(g_viewerSessionClass.unwrap(self));
+}
+
+void decorateViewerSession(ObjectBuilder& proto) {
+    proto.def("status", 0, [](Value self, std::span<const Value>) -> Value {
+        auto* h = unwrapSession(self);
+        Entry* e = h ? entryById(h->id) : nullptr;
+        return e ? statusOf(*e) : closedStatus();
+    });
+    proto.def("stats", 0, [](Value self, std::span<const Value>) -> Value {
+        auto* h = unwrapSession(self);
+        Entry* e = h ? entryById(h->id) : nullptr;
+        return e ? statsOf(*e) : ev::null();
+    });
+    proto.def("audio", 0, [](Value self, std::span<const Value>) -> Value {
+        auto* h = unwrapSession(self);
+        Entry* e = h ? entryById(h->id) : nullptr;
+        return e ? audioOf(*e) : ev::null();
+    });
+    proto.def("probes", 0, [](Value self, std::span<const Value>) -> Value {
+        auto* h = unwrapSession(self);
+        Entry* e = h ? entryById(h->id) : nullptr;
+        return e ? probesOf(*e) : ev::null();
+    });
+    proto.def("sendInput", 1, [](Value self, std::span<const Value> a) -> Value {
+        auto* h = unwrapSession(self);
+        const InputEvent in = inputFrom(a.empty() ? ev::undefined() : a[0]);
+        if (Entry* e = h ? entryById(h->id) : nullptr) e->session->send_input(in);
+        return ev::undefined();
+    });
+    proto.def("setMicMuted", 1, [](Value self, std::span<const Value> a) -> Value {
+        if (a.empty() || !ev::isBool(a[0])) return ev::throwTypeError("setMicMuted(muted): a boolean");
+        auto* h = unwrapSession(self);
+        if (Entry* e = h ? entryById(h->id) : nullptr) e->session->set_mic_muted(ev::toBool(a[0]));
+        return ev::undefined();
+    });
+    proto.def("setPlaybackMuted", 1, [](Value self, std::span<const Value> a) -> Value {
+        if (a.empty() || !ev::isBool(a[0])) return ev::throwTypeError("setPlaybackMuted(muted): a boolean");
+        auto* h = unwrapSession(self);
+        if (Entry* e = h ? entryById(h->id) : nullptr) e->session->set_playback_muted(ev::toBool(a[0]));
+        return ev::undefined();
+    });
+    // request(command, {outArg}) -> Promise<{ok, text, file}>: a command
+    // line for the host over the session's text lane (protocol 1.6).
+    proto.def("request", 2, [](Value self, std::span<const Value> a) -> Value {
+        auto* h = unwrapSession(self);
+        const uint32_t id = h ? h->id : 0;
+        const char* usage = "session.request(command, {outArg}): command is a string or an array of strings";
+        std::vector<std::string> argv;
+        ev::Persistent cmd(a.empty() ? ev::undefined() : a[0]);
+        if (ev::isString(cmd.get())) {
+            argv = splitCommand(ev::toUtf8(cmd.get()));
+        } else if (ev::isObject(cmd.get())) {
+            Value lenV = ev::getProperty(cmd.get(), "length");
+            if (!ev::isNumber(lenV)) return ev::throwTypeError(usage);
+            const double len = ev::toDouble(lenV);
+            if (!(len >= 0.0 && len <= double(kMaxTextArgs))) return ev::throwTypeError(usage);
+            for (uint32_t i = 0; i < static_cast<uint32_t>(len); ++i) {
+                Value e = ev::getElement(cmd.get(), i);
+                if (!ev::isString(e)) return ev::throwTypeError(usage);
+                argv.push_back(ev::toUtf8(e));
+            }
+        } else {
+            return ev::throwTypeError(usage);
+        }
+        if (argv.empty()) return ev::throwTypeError("session.request: an empty command");
+        size_t outArg = 0;
+        if (a.size() > 1 && ev::isObject(a[1])) {
+            Value o = ev::getProperty(a[1], "outArg");
+            if (ev::isNumber(o)) {
+                const double d = ev::toDouble(o);
+                if (!(d >= 1.0 && d < double(argv.size())) || d != std::floor(d)) {
+                    return ev::throwTypeError("session.request: outArg is the index (>= 1) of an argument");
+                }
+                outArg = static_cast<size_t>(d);
+            }
+        }
+        ev::Persistent promise(ev::createPromise());
+        const uint64_t key = g_nextRequest++;
+        g_requests.emplace(key, std::make_unique<ev::Persistent>(promise.get()));
+        auto done = [key](TextReply r) {
+            {
+                std::lock_guard<std::mutex> lk(g_repliesM);
+                g_replies.emplace_back(key, std::move(r));
+            }
+            if (g_viewerHooks.wake) g_viewerHooks.wake();
+        };
+        if (Entry* e = entryById(id)) e->session->request(std::move(argv), outArg, std::move(done));
+        else done(TextReply{false, "the session is closed", {}});
+        return promise.get();
+    });
+    auto addL = [](Value self, std::span<const Value> a) -> Value {
+        if (a.size() < 2 || !ev::isString(a[0]) || !ev::isFunction(a[1])) {
+            return ev::throwTypeError("session.on(event, fn): event is 'state' or 'config', fn a function");
+        }
+        const std::string event = ev::toUtf8(a[0]);
+        if (!knownSessionEvent(event)) return ev::throwTypeError("session.on: unknown event '" + event + "'");
+        auto* h = unwrapSession(self);
+        Entry* e = h ? entryById(h->id) : nullptr;
+        if (!e) return self;
+        for (const auto& l : e->listeners) {
+            if (l.event == event && l.fn->get() == a[1]) return self;
+        }
+        e->listeners.push_back({event, std::make_shared<ev::Persistent>(a[1])});
+        return self;
+    };
+    auto removeL = [](Value self, std::span<const Value> a) -> Value {
+        if (a.size() < 2 || !ev::isString(a[0])) return self;
+        const std::string event = ev::toUtf8(a[0]);
+        auto* h = unwrapSession(self);
+        if (Entry* e = h ? entryById(h->id) : nullptr) {
+            std::erase_if(e->listeners, [&](const SessionListener& l) { return l.event == event && l.fn->get() == a[1]; });
+        }
+        return self;
+    };
+    proto.def("on", 2, addL);
+    proto.def("addEventListener", 2, addL);
+    proto.def("off", 2, removeL);
+    proto.def("removeEventListener", 2, removeL);
+}
+
 }  // namespace
 
 void setViewerHooks(ViewerHooks hooks) { g_viewerHooks = std::move(hooks); }
 
 ViewerSession* viewerSession(Value object) {
     if (!ev::isObject(object)) return nullptr;
+    if (auto* h = unwrapSession(object)) {
+        Entry* e = entryById(h->id);
+        return e ? e->session.get() : nullptr;
+    }
     for (auto& e : g_sessions) {
         if (e->object && e->object->get() == object) return e->session.get();
     }
@@ -446,6 +589,12 @@ ViewerSession* viewerSession(Value object) {
 }
 
 void defineConnect(ObjectBuilder& remote) {
+    ev::bindClass<ViewerSessionHandle, &g_viewerSessionClass>(g_viewerSessionClass, "RemoteSession")
+        .method<&ViewerSessionHandle::probe>("probe")
+        .method<&ViewerSessionHandle::close>("close")
+        .decorate(decorateViewerSession)
+        .install();
+
     remote.def("connect", 1, [](Value, std::span<const Value> args) -> Value {
         ViewerOptions options = optionsFrom(args);
         // Over ssh every connection of the session starts a program (the
@@ -463,122 +612,11 @@ void defineConnect(ObjectBuilder& remote) {
         if (g_viewerHooks.sessionStarting) g_viewerHooks.sessionStarting(entry->session.get(), options);
         const uint32_t id = entry->id;
 
-        ObjectBuilder obj;
+        auto handle = std::make_unique<ViewerSessionHandle>();
+        handle->id = id;
+        ObjectBuilder obj(g_viewerSessionClass.createInstance(std::move(handle)));
         obj.set("id", double(id));
         obj.set("target", options.target.describe());
-        obj.def("status", 0, [id](Value, std::span<const Value>) -> Value {
-            Entry* e = entryById(id);
-            return e ? statusOf(*e) : closedStatus();
-        });
-        obj.def("stats", 0, [id](Value, std::span<const Value>) -> Value {
-            Entry* e = entryById(id);
-            return e ? statsOf(*e) : ev::null();
-        });
-        obj.def("audio", 0, [id](Value, std::span<const Value>) -> Value {
-            Entry* e = entryById(id);
-            return e ? audioOf(*e) : ev::null();
-        });
-        obj.def("probe", 0, [id](Value, std::span<const Value>) -> Value {
-            Entry* e = entryById(id);
-            return ev::fromBool(e && e->session->probe());
-        });
-        obj.def("probes", 0, [id](Value, std::span<const Value>) -> Value {
-            Entry* e = entryById(id);
-            return e ? probesOf(*e) : ev::null();
-        });
-        obj.def("sendInput", 1, [id](Value, std::span<const Value> a) -> Value {
-            const InputEvent in = inputFrom(a.empty() ? ev::undefined() : a[0]);
-            if (Entry* e = entryById(id)) e->session->send_input(in);
-            return ev::undefined();
-        });
-        obj.def("setMicMuted", 1, [id](Value, std::span<const Value> a) -> Value {
-            if (a.empty() || !ev::isBool(a[0])) return ev::throwTypeError("setMicMuted(muted): a boolean");
-            if (Entry* e = entryById(id)) e->session->set_mic_muted(ev::toBool(a[0]));
-            return ev::undefined();
-        });
-        obj.def("setPlaybackMuted", 1, [id](Value, std::span<const Value> a) -> Value {
-            if (a.empty() || !ev::isBool(a[0])) return ev::throwTypeError("setPlaybackMuted(muted): a boolean");
-            if (Entry* e = entryById(id)) e->session->set_playback_muted(ev::toBool(a[0]));
-            return ev::undefined();
-        });
-        // request(command, {outArg}) -> Promise<{ok, text, file}>: a command
-        // line for the host over the session's text lane (protocol 1.6).
-        obj.def("request", 2, [id](Value, std::span<const Value> a) -> Value {
-            const char* usage = "session.request(command, {outArg}): command is a string or an array of strings";
-            std::vector<std::string> argv;
-            ev::Persistent cmd(a.empty() ? ev::undefined() : a[0]);
-            if (ev::isString(cmd.get())) {
-                argv = splitCommand(ev::toUtf8(cmd.get()));
-            } else if (ev::isObject(cmd.get())) {
-                Value lenV = ev::getProperty(cmd.get(), "length");
-                if (!ev::isNumber(lenV)) return ev::throwTypeError(usage);
-                const double len = ev::toDouble(lenV);
-                if (!(len >= 0.0 && len <= double(kMaxTextArgs))) return ev::throwTypeError(usage);
-                for (uint32_t i = 0; i < static_cast<uint32_t>(len); ++i) {
-                    Value e = ev::getElement(cmd.get(), i);
-                    if (!ev::isString(e)) return ev::throwTypeError(usage);
-                    argv.push_back(ev::toUtf8(e));
-                }
-            } else {
-                return ev::throwTypeError(usage);
-            }
-            if (argv.empty()) return ev::throwTypeError("session.request: an empty command");
-            size_t outArg = 0;
-            if (a.size() > 1 && ev::isObject(a[1])) {
-                Value o = ev::getProperty(a[1], "outArg");
-                if (ev::isNumber(o)) {
-                    const double d = ev::toDouble(o);
-                    if (!(d >= 1.0 && d < double(argv.size())) || d != std::floor(d)) {
-                        return ev::throwTypeError("session.request: outArg is the index (>= 1) of an argument");
-                    }
-                    outArg = static_cast<size_t>(d);
-                }
-            }
-            ev::Persistent promise(ev::createPromise());
-            const uint64_t key = g_nextRequest++;
-            g_requests.emplace(key, std::make_unique<ev::Persistent>(promise.get()));
-            auto done = [key](TextReply r) {
-                {
-                    std::lock_guard<std::mutex> lk(g_repliesM);
-                    g_replies.emplace_back(key, std::move(r));
-                }
-                if (g_viewerHooks.wake) g_viewerHooks.wake();
-            };
-            if (Entry* e = entryById(id)) e->session->request(std::move(argv), outArg, std::move(done));
-            else done(TextReply{false, "the session is closed", {}});
-            return promise.get();
-        });
-        obj.def("close", 0, [id](Value, std::span<const Value>) -> Value {
-            const bool was = entryById(id) != nullptr;
-            destroyEntry(id);
-            return ev::fromBool(was);
-        });
-        auto addL = [id](Value self, std::span<const Value> a) -> Value {
-            if (a.size() < 2 || !ev::isString(a[0]) || !ev::isFunction(a[1])) {
-                return ev::throwTypeError("session.on(event, fn): event is 'state' or 'config', fn a function");
-            }
-            const std::string event = ev::toUtf8(a[0]);
-            if (!knownSessionEvent(event)) return ev::throwTypeError("session.on: unknown event '" + event + "'");
-            Entry* e = entryById(id);
-            if (!e) return self;
-            for (const auto& l : e->listeners) {
-                if (l.event == event && l.fn->get() == a[1]) return self;
-            }
-            e->listeners.push_back({event, std::make_shared<ev::Persistent>(a[1])});
-            return self;
-        };
-        auto removeL = [id](Value self, std::span<const Value> a) -> Value {
-            if (a.size() < 2 || !ev::isString(a[0])) return self;
-            const std::string event = ev::toUtf8(a[0]);
-            if (Entry* e = entryById(id)) {
-                std::erase_if(e->listeners, [&](const SessionListener& l) { return l.event == event && l.fn->get() == a[1]; });
-            }
-            return self;
-        };
-        obj.def("on", 2, addL);
-        obj.def("addEventListener", 2, addL);
-        obj.def("off", 2, removeL);
-        obj.def("removeEventListener", 2, removeL);
         obj.set("onstate", ev::null());
         obj.set("onconfig", ev::null());
 
