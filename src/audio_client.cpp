@@ -83,7 +83,8 @@ struct AudioClient::Impl {
                 AudioDataMsg d;
                 if (!d.decode(m.payload, MsgType::AudioDown)) return bad("AudioDown", why);
                 const audio::Format& f = started.playback_format;
-                if (!audio::decode_pcm(reinterpret_cast<const uint8_t*>(d.pcm.data()), d.pcm.size(), f, down)) {
+                if (f.channels == 0 ||
+                    !audio::decode_pcm(reinterpret_cast<const uint8_t*>(d.pcm.data()), d.pcm.size(), f, down)) {
                     return bad("AudioDown (not whole frames)", why);
                 }
                 if (h.on_audio) h.on_audio(d.seq, d.capture_us, down.data(), uint32_t(down.size() / f.channels));
@@ -181,6 +182,10 @@ std::unique_ptr<AudioClient> AudioClient::connect(std::unique_ptr<Stream> stream
         if (err) *err = diag.empty() ? failure : failure + " (" + diag + ")";
         s.shutdown();
         return nullptr;
+    }
+    if (impl->started.playback && impl->started.playback_format != options.playback_format) {
+        // Prevent reader thread from delivering mismatched channel counts into caller's ring buffer.
+        impl->h.on_audio = {};
     }
     Impl* p = impl.get();
     p->reader = std::thread([p] { p->run(); });

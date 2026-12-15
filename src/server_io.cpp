@@ -354,6 +354,7 @@ void Server::Impl::handle_ping(ClientConn& c, std::string_view payload) {
     if (c.dead || c.closing) return;
     c.out_bytes += pong->size();
     c.out.insert(c.out.begin() + (c.handed ? 1 : 0), std::move(pong));
+    if (c.out_bytes > kMaxQueuedOutput) c.dead = true;
 }
 
 void Server::Impl::handle_hello(ClientConn& c, std::string_view payload) {

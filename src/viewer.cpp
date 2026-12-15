@@ -196,6 +196,8 @@ void ViewerSession::connect_thread(ViewerOptions options) {
         it.config = sc;
         it.received = Clock::now();
         std::lock_guard<std::mutex> lk(m_);
+        constexpr size_t kMaxViewerQueue = 256;
+        if (queue_.size() >= kMaxViewerQueue) queue_.pop_front();
         queue_.push_back(std::move(it));
         cv_.notify_all();
     };
@@ -209,6 +211,12 @@ void ViewerSession::connect_thread(ViewerOptions options) {
         it.received = Clock::now();
         latency_.on_video(v, it.received);
         std::lock_guard<std::mutex> lk(m_);
+        constexpr size_t kMaxViewerQueue = 256;
+        if (queue_.size() >= kMaxViewerQueue) {
+            auto drop = std::find_if(queue_.begin(), queue_.end(), [](const Item& x) { return !x.is_config; });
+            if (drop != queue_.end()) queue_.erase(drop);
+            else queue_.pop_front();
+        }
         queue_.push_back(std::move(it));
         cv_.notify_all();
     };
@@ -267,7 +275,12 @@ void ViewerSession::connect_thread(ViewerOptions options) {
     } else if (!live_->input_lane_error().empty()) {
         say("input on the control connection: " + live_->input_lane_error());
     }
-    if (user_closed_) live_->close();
+    bool should_close = false;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        should_close = user_closed_;
+    }
+    if (should_close) live_->close();
     if (wake_) wake_();
     // The audio lane comes up on its own thread, so video never waits for it.
     if (options.audio.enabled) {
@@ -316,17 +329,17 @@ void ViewerSession::audio_thread(ViewerOptions options, brolink::lanes::Grant gr
         o.mic_generator = [this](float* out, uint32_t frames) { mic_tone_->fill(out, frames); };
     }
     if (ao.record_seconds > 0) {
-        auto rec = std::make_unique<Recording>();
+        auto rec = std::make_shared<Recording>();
         rec->rate = o.lane.playback_format.rate;
         rec->channels = o.lane.playback_format.channels;
         rec->frames.resize(size_t(rec->rate) * ao.record_seconds);
-        Recording* r = rec.get();
-        o.on_played = [r](const float* f, uint32_t n, int64_t) {
-            const size_t at = r->used.load(std::memory_order_relaxed);
-            const size_t k = std::min<size_t>(n, r->frames.size() - at);
-            for (size_t i = 0; i < k; ++i) r->frames[at + i] = f[i * r->channels];
-            r->used.store(at + k, std::memory_order_release);
+        o.on_played = [rec](const float* f, uint32_t n, int64_t) {
+            const size_t at = rec->used.load(std::memory_order_relaxed);
+            const size_t k = std::min<size_t>(n, rec->frames.size() - at);
+            for (size_t i = 0; i < k; ++i) rec->frames[at + i] = f[i * rec->channels];
+            rec->used.store(at + k, std::memory_order_release);
         };
+        std::lock_guard<std::mutex> lk(m_);
         recording_ = std::move(rec);
     }
 
@@ -478,10 +491,15 @@ bool ViewerSession::playback_muted() const {
 void ViewerSession::recorded_audio(std::vector<float>& frames, uint32_t& rate, uint32_t& channels) const {
     rate = channels = 0;
     frames.clear();
-    if (!recording_) return;
-    const size_t n = recording_->used.load(std::memory_order_acquire);
-    frames.assign(recording_->frames.begin(), recording_->frames.begin() + std::ptrdiff_t(n));
-    rate = recording_->rate;
+    std::shared_ptr<Recording> rec;
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        rec = recording_;
+    }
+    if (!rec) return;
+    const size_t n = rec->used.load(std::memory_order_acquire);
+    frames.assign(rec->frames.begin(), rec->frames.begin() + std::ptrdiff_t(n));
+    rate = rec->rate;
     channels = 1;
 }
 

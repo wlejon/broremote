@@ -220,7 +220,7 @@ private:
     std::vector<QueuedRequest> text_queue_;
 
     // The audio thread's sources.
-    std::unique_ptr<Recording> recording_;
+    std::shared_ptr<Recording> recording_;
     std::vector<float> mic_file_;    // mono at mic_file_rate_
     uint32_t mic_file_rate_ = 0;
     size_t mic_file_pos_ = 0;

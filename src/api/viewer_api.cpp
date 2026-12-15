@@ -151,8 +151,10 @@ std::string strOpt(Value opts, const char* key, const std::string& def, bool* gi
     Value v = ev::getProperty(opts, key);
     if (ev::isUndefined(v) || ev::isNull(v)) return def;
     if (!ev::isString(v)) optionError(std::string(key) + " must be a string");
+    std::string s = ev::toUtf8(v);
+    if (s.find('\0') != std::string::npos) optionError(std::string(key) + " must not contain NUL bytes");
     if (given) *given = true;
-    return ev::toUtf8(v);
+    return s;
 }
 
 bool boolOpt(Value opts, const char* key, bool def) {
@@ -174,11 +176,23 @@ double numOpt(Value opts, const char* key, double def, double lo, double hi) {
 }
 
 bool socketNameOk(const std::string& s) {
-    if (s.empty() || s.size() > 64) return false;
+    if (s.empty() || s.size() > 64 || s == "." || s == "..") return false;
     return std::all_of(s.begin(), s.end(), [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
                c == '-';
     });
+}
+
+bool sshHostOk(const std::string& s) {
+    if (s.empty() || s.front() == '-') return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+bool hasLineBreak(const std::string& s) {
+    return s.find('\r') != std::string::npos || s.find('\n') != std::string::npos;
 }
 
 ViewerOptions optionsFrom(std::span<const Value> args) {
@@ -189,10 +203,16 @@ ViewerOptions optionsFrom(std::span<const Value> args) {
     ev::Persistent opts(args[0]);
     ConnectTarget& t = o.target;
     t.ssh_host = strOpt(opts.get(), "ssh", "");
+    if (!t.ssh_host.empty() && !sshHostOk(t.ssh_host)) {
+        optionError("ssh host must not start with '-' or contain whitespace/control characters");
+    }
     t.socket = strOpt(opts.get(), "socket", t.socket, &t.socket_given);
-    if (!socketNameOk(t.socket)) optionError("socket must be 1-64 of [A-Za-z0-9._-]");
+    if (!socketNameOk(t.socket)) optionError("socket must be 1-64 of [A-Za-z0-9._-] and not '.' or '..'");
     t.ssh_command = strOpt(opts.get(), "sshCommand", t.ssh_command, &t.command_given);
     t.ssh_program = strOpt(opts.get(), "sshProgram", "");
+    if (hasLineBreak(t.ssh_command) || hasLineBreak(t.ssh_program)) {
+        optionError("sshCommand and sshProgram must not contain newlines");
+    }
     t.pty = boolOpt(opts.get(), "pty", t.pty);
     t.input_lane = boolOpt(opts.get(), "inputLane", t.input_lane);
     o.client_name = strOpt(opts.get(), "name", o.client_name);
@@ -477,8 +497,9 @@ void decorateViewerSession(ObjectBuilder& proto) {
     });
     proto.def("sendInput", 1, [](Value self, std::span<const Value> a) -> Value {
         auto* h = unwrapSession(self);
+        const uint32_t id = h ? h->id : 0;
         const InputEvent in = inputFrom(a.empty() ? ev::undefined() : a[0]);
-        if (Entry* e = h ? entryById(h->id) : nullptr) e->session->send_input(in);
+        if (Entry* e = id ? entryById(id) : nullptr) e->session->send_input(in);
         return ev::undefined();
     });
     proto.def("setMicMuted", 1, [](Value self, std::span<const Value> a) -> Value {
@@ -501,6 +522,7 @@ void decorateViewerSession(ObjectBuilder& proto) {
         const char* usage = "session.request(command, {outArg}): command is a string or an array of strings";
         std::vector<std::string> argv;
         ev::Persistent cmd(a.empty() ? ev::undefined() : a[0]);
+        ev::Persistent opts(a.size() > 1 ? a[1] : ev::undefined());
         if (ev::isString(cmd.get())) {
             argv = splitCommand(ev::toUtf8(cmd.get()));
         } else if (ev::isObject(cmd.get())) {
@@ -518,8 +540,8 @@ void decorateViewerSession(ObjectBuilder& proto) {
         }
         if (argv.empty()) return ev::throwTypeError("session.request: an empty command");
         size_t outArg = 0;
-        if (a.size() > 1 && ev::isObject(a[1])) {
-            Value o = ev::getProperty(a[1], "outArg");
+        if (ev::isObject(opts.get())) {
+            Value o = ev::getProperty(opts.get(), "outArg");
             if (ev::isNumber(o)) {
                 const double d = ev::toDouble(o);
                 if (!(d >= 1.0 && d < double(argv.size())) || d != std::floor(d)) {
@@ -629,7 +651,7 @@ void defineConnect(ObjectBuilder& remote) {
 }
 
 void tickViewers() {
-    if (!g_requests.empty()) settleRequests();
+    settleRequests();
     // A listener may close sessions (any of them): walk by id.
     std::vector<uint32_t> ids;
     for (auto& e : g_sessions) ids.push_back(e->id);
