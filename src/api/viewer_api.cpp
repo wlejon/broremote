@@ -420,12 +420,26 @@ InputEvent inputFrom(Value evIn) {
         if (!ev::isNumber(v) || !std::isfinite(ev::toDouble(v))) ev::throwTypeError(std::string("sendInput: ") + key + " must be a number");
         return ev::toDouble(v);
     };
+    auto u32 = [&](const char* key) -> uint32_t {
+        double v = num(key);
+        if (v < 0.0 || v > static_cast<double>(UINT32_MAX)) {
+            ev::throwRangeError(std::string("sendInput: ") + key + " out of uint32 range");
+        }
+        return static_cast<uint32_t>(v);
+    };
+    auto i32 = [&](const char* key) -> int32_t {
+        double v = num(key);
+        if (v < static_cast<double>(INT32_MIN) || v > static_cast<double>(INT32_MAX)) {
+            ev::throwRangeError(std::string("sendInput: ") + key + " out of int32 range");
+        }
+        return static_cast<int32_t>(v);
+    };
     auto pressed = [&] { return boolOpt(obj.get(), "pressed", true); };
-    if (kind == "key") return InputEvent::key(uint32_t(num("code")), pressed());
-    if (kind == "button") return InputEvent::button(uint32_t(num("code")), pressed());
+    if (kind == "key") return InputEvent::key(u32("code"), pressed());
+    if (kind == "button") return InputEvent::button(u32("code"), pressed());
     if (kind == "motion") return InputEvent::motion(float(num("x")), float(num("y")));
     if (kind == "relative") return InputEvent::relative(float(num("x")), float(num("y")));
-    if (kind == "wheel") return InputEvent::wheel(int32_t(num("x")), int32_t(num("y")));
+    if (kind == "wheel") return InputEvent::wheel(i32("x"), i32("y"));
     ev::throwTypeError("sendInput: kind is 'key', 'button', 'motion', 'relative' or 'wheel'");
 }
 
