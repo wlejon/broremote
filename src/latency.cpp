@@ -1,6 +1,7 @@
 #include "broremote/latency.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace broremote {
 
@@ -25,16 +26,20 @@ int64_t marker_from_luma(const uint8_t (&luma)[kMarkerBits]) {
 }
 
 int64_t read_marker(const DecodedFrame& f) {
-    if (f.memory != brovideo::PictureMemory::Cpu || f.data.empty()) return -1;
+    if (f.memory != brovideo::PictureMemory::Cpu || f.data.empty() || f.stride == 0) return -1;
     if (f.width < (3 + kMarkerBits) * kMarkerBlock || f.height < (kMarkerRow + 1) * kMarkerBlock) return -1;
     uint8_t luma[kMarkerBits];
     for (uint32_t i = 0; i < kMarkerBits; ++i) {
         uint32_t x = 0, y = 0;
         marker_point(i, x, y);
+        const size_t row_off = size_t(y) * size_t(f.stride);
         if (f.format == PixelFormat::NV12) {
-            luma[i] = f.data[size_t(y) * f.stride + x];  // limited range: black 16, white 235
+            if (row_off > f.data.size() || size_t(x) >= f.data.size() - row_off) return -1;
+            luma[i] = f.data[row_off + x];  // limited range: black 16, white 235
         } else {
-            const uint8_t* p = f.data.data() + size_t(y) * f.stride + size_t(x) * 4;
+            const size_t col_off = size_t(x) * 4;
+            if (row_off > f.data.size() || col_off + 3 > f.data.size() - row_off) return -1;
+            const uint8_t* p = f.data.data() + row_off + col_off;
             luma[i] = uint8_t((p[0] + p[1] + p[2]) / 3);
         }
     }
@@ -43,9 +48,16 @@ int64_t read_marker(const DecodedFrame& f) {
 
 void LatencyTracker::on_pong(Clock::time_point sent, Clock::time_point received, uint64_t server_us) {
     if (received < sent) return;
+    constexpr double kMaxRttUs = 3600.0 * 1e6;
+    const double sent_us = us_of(sent);
+    const double recv_us = us_of(received);
+    const double rtt_us = recv_us - sent_us;
+    if (!std::isfinite(rtt_us) || rtt_us < 0.0 || rtt_us > kMaxRttUs) return;
+    const double offset_us = double(server_us) - (sent_us + recv_us) / 2.0;
+    if (!std::isfinite(offset_us)) return;
     Sample s;
-    s.rtt_us = us_of(received) - us_of(sent);
-    s.offset_us = double(server_us) - (us_of(sent) + us_of(received)) / 2;
+    s.rtt_us = rtt_us;
+    s.offset_us = offset_us;
     s.at = received;
     std::lock_guard<std::mutex> lk(m_);
     sum_.pongs += 1;
@@ -74,6 +86,9 @@ std::optional<Clock::time_point> LatencyTracker::to_local(uint64_t server_us) co
         if (s.rtt_us < best->rtt_us) best = &s;
     }
     const double local_us = double(server_us) - best->offset_us;
+    // Stay well inside int64_t nanoseconds (~9.2e12 us) to avoid float-cast-overflow UB.
+    constexpr double kMaxClockUs = 4e12;
+    if (!std::isfinite(local_us) || std::abs(local_us) > kMaxClockUs) return std::nullopt;
     return Clock::time_point(std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double, std::micro>(local_us)));
 }
@@ -129,12 +144,16 @@ void LatencyTracker::on_presented(uint64_t frame_id, Clock::time_point when) {
     std::optional<Clock::time_point> submit;
     if (t && t->timing.valid) submit = to_local(t->timing.submit_us);
     if (t && t->have_decoded && submit) {
-        const auto encoded = *submit + std::chrono::microseconds(t->timing.queue_us + t->timing.encode_us);
-        const auto send_start = encoded + std::chrono::microseconds(t->have_sent ? t->wait_us : 0);
+        constexpr uint64_t kMaxSpanUs = 3600ull * 1000000ull;
+        const uint64_t q_us = std::min(t->timing.queue_us, kMaxSpanUs);
+        const uint64_t e_us = std::min(t->timing.encode_us, kMaxSpanUs);
+        const uint64_t w_us = t->have_sent ? std::min(t->wait_us, kMaxSpanUs) : 0;
+        const auto encoded = *submit + std::chrono::microseconds(int64_t(q_us + e_us));
+        const auto send_start = encoded + std::chrono::microseconds(int64_t(w_us));
         sum_.frames += 1;
-        sum_.queue += double(t->timing.queue_us) / 1000.0;
-        sum_.encode += double(t->timing.encode_us) / 1000.0;
-        sum_.wait += double(t->have_sent ? t->wait_us : 0) / 1000.0;
+        sum_.queue += double(q_us) / 1000.0;
+        sum_.encode += double(e_us) / 1000.0;
+        sum_.wait += double(w_us) / 1000.0;
         sum_.net += ms(t->received - send_start);
         sum_.max_net = std::max(sum_.max_net, ms(t->received - send_start));
         sum_.max_kbytes = std::max(sum_.max_kbytes, double(t->bytes) / 1000.0);
@@ -154,12 +173,16 @@ void LatencyTracker::on_presented(uint64_t frame_id, Clock::time_point when) {
         p.present = ms(when - probe_->decoded_at);
         if (Trace* a = find(probe_->frame_id); a && a->timing.valid) {
             if (auto s = to_local(a->timing.submit_us)) {
-                const auto encoded = *s + std::chrono::microseconds(a->timing.queue_us + a->timing.encode_us);
-                const auto send_start = encoded + std::chrono::microseconds(a->have_sent ? a->wait_us : 0);
+                constexpr uint64_t kMaxSpanUs = 3600ull * 1000000ull;
+                const uint64_t q_us = std::min(a->timing.queue_us, kMaxSpanUs);
+                const uint64_t e_us = std::min(a->timing.encode_us, kMaxSpanUs);
+                const uint64_t w_us = a->have_sent ? std::min(a->wait_us, kMaxSpanUs) : 0;
+                const auto encoded = *s + std::chrono::microseconds(int64_t(q_us + e_us));
+                const auto send_start = encoded + std::chrono::microseconds(int64_t(w_us));
                 p.uplink = ms(*s - probe_->sent);
-                p.queue = double(a->timing.queue_us) / 1000.0;
-                p.encode = double(a->timing.encode_us) / 1000.0;
-                p.wait = double(a->have_sent ? a->wait_us : 0) / 1000.0;
+                p.queue = double(q_us) / 1000.0;
+                p.encode = double(e_us) / 1000.0;
+                p.wait = double(w_us) / 1000.0;
                 p.net = ms(a->received - send_start);
                 p.dwait = ms(a->dstart - a->received);
                 p.decode = ms(a->decoded - a->dstart);

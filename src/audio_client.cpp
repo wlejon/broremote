@@ -203,7 +203,7 @@ const AudioStartedMsg& AudioClient::started() const { return impl_->started; }
 
 bool AudioClient::send_mic(const float* frames, uint32_t n, uint64_t capture_us) {
     Impl& s = *impl_;
-    if (!s.open || !s.started.mic) return false;
+    if (!s.open || !s.started.mic || !s.started.mic_format.valid() || (n > 0 && !frames)) return false;
     std::lock_guard<std::mutex> lk(s.write_m);
     s.pcm.clear();
     audio::encode_pcm(frames, n, s.started.mic_format, s.pcm);
@@ -255,8 +255,8 @@ struct AudioSession::Impl {
     Stats base;            // the fixed parts (devices, notes, flags)
     std::string closed;
     struct Sample {
-        int64_t rtt_us;
-        int64_t offset_us;  // host clock - this clock
+        double rtt_us;
+        double offset_us;  // host clock - this clock
     };
     std::deque<Sample> samples;
     AudioStatsMsg host;
@@ -265,7 +265,7 @@ struct AudioSession::Impl {
 
     void note(const std::string& s) { base.notes += (base.notes.empty() ? "" : "; ") + s; }
 
-    bool best_offset(int64_t* offset, int64_t* rtt) const {
+    bool best_offset(double* offset, double* rtt) const {
         if (samples.empty()) return false;
         const Sample* b = &samples.front();
         for (const Sample& s : samples) {
@@ -278,10 +278,16 @@ struct AudioSession::Impl {
 
     void send_loop() {
         auto next_ping = std::chrono::steady_clock::now();
-        const audio::Format f = client->started().mic_format;
-        std::vector<float> buf(size_t(f.rate * kMaxUpPacketMs / 1000) * f.channels);
-        // Whatever the mic captured while the lane came up is stale.
-        if (mic_ring) mic_ring->skip(mic_ring->available());
+        std::vector<float> buf;
+        uint32_t buf_channels = 0;
+        if (mic_ring) {
+            buf_channels = mic_ring->channels();
+            const uint32_t max_frames =
+                std::max<uint32_t>(1, uint32_t(uint64_t(mic_ring->rate()) * kMaxUpPacketMs / 1000));
+            buf.resize(size_t(max_frames) * buf_channels);
+            // Whatever the mic captured while the lane came up is stale.
+            mic_ring->skip(mic_ring->available());
+        }
         while (!stopping) {
             {
                 std::unique_lock<std::mutex> lk(wake_m);
@@ -290,9 +296,10 @@ struct AudioSession::Impl {
                 mic_pending.store(false, std::memory_order_relaxed);
             }
             if (stopping) break;
-            if (mic_ring) {
+            if (mic_ring && buf_channels > 0) {
+                const uint32_t cap = uint32_t(buf.size() / buf_channels);
                 while (uint32_t avail = mic_ring->available()) {
-                    const uint32_t n = std::min<uint32_t>(avail, uint32_t(buf.size() / f.channels));
+                    const uint32_t n = std::min<uint32_t>(avail, cap);
                     int64_t stamp = 0;
                     mic_ring->read(buf.data(), n, &stamp);
                     if (mic_muted) continue;
@@ -333,7 +340,7 @@ std::unique_ptr<AudioSession> AudioSession::start(std::unique_ptr<Stream> stream
             self->mic_pending.store(true, std::memory_order_release);
             self->wake_cv.notify_one();
         };
-        const uint32_t period = std::max<uint32_t>(1, f.rate * options.period_ms / 1000);
+        const uint32_t period = std::max<uint32_t>(1, uint32_t(uint64_t(f.rate) * options.period_ms / 1000));
         std::string e;
         if (options.mic_generator) {
             s.mic_ep = audio::generated_capture(f.rate, f.channels, period, options.mic_generator, std::move(deliver),
@@ -368,7 +375,7 @@ std::unique_ptr<AudioSession> AudioSession::start(std::unique_ptr<Stream> stream
         spec.sink = audio::Sink::Speakers;
         spec.rate = f.rate;
         spec.channels = f.channels;
-        spec.period_frames = std::max<uint32_t>(1, f.rate * options.period_ms / 1000);
+        spec.period_frames = std::max<uint32_t>(1, uint32_t(uint64_t(f.rate) * options.period_ms / 1000));
         spec.name = "broremote";
         spec.device = options.speaker_device;
         std::string e;
@@ -406,11 +413,15 @@ std::unique_ptr<AudioSession> AudioSession::start(std::unique_ptr<Stream> stream
     };
     h.on_pong = [self](std::chrono::steady_clock::time_point sent, std::chrono::steady_clock::time_point received,
                        uint64_t server_us) {
+        if (received < sent) return;
         using us = std::chrono::microseconds;
-        const int64_t a = std::chrono::duration_cast<us>(sent.time_since_epoch()).count();
-        const int64_t b = std::chrono::duration_cast<us>(received.time_since_epoch()).count();
+        const double a = double(std::chrono::duration_cast<us>(sent.time_since_epoch()).count());
+        const double b = double(std::chrono::duration_cast<us>(received.time_since_epoch()).count());
+        const double rtt = b - a;
+        if (rtt < 0.0 || rtt > 3600.0 * 1e6) return;
+        const double offset = double(server_us) - (a + rtt * 0.5);
         std::lock_guard<std::mutex> lk(self->m);
-        self->samples.push_back({b - a, int64_t(server_us) - (a + (b - a) / 2)});
+        self->samples.push_back({rtt, offset});
         if (self->samples.size() > kOffsetSamples) self->samples.pop_front();
     };
     h.on_closed = [self](const std::string& why) {
@@ -427,8 +438,15 @@ std::unique_ptr<AudioSession> AudioSession::start(std::unique_ptr<Stream> stream
     }
     const AudioStartedMsg& st = s.client->started();
     if (!st.message.empty()) s.note("host: " + st.message);
-    if (!st.mic && s.mic_ep) {
+    if (st.mic && st.mic_format != lane.mic_format) {
+        s.note("the host wants " + st.mic_format.describe() + ", not the " + lane.mic_format.describe() +
+               " offered: mic off");
         s.mic_ep.reset();
+        s.mic_ring.reset();
+        s.base.mic_device.clear();
+    } else if (!st.mic && s.mic_ep) {
+        s.mic_ep.reset();
+        s.mic_ring.reset();
         s.base.mic_device.clear();
     }
     if (st.playback && st.playback_format != lane.playback_format) {
@@ -441,8 +459,8 @@ std::unique_ptr<AudioSession> AudioSession::start(std::unique_ptr<Stream> stream
         s.spk_ep.reset();
         s.base.speaker_device.clear();
     }
-    s.base.mic = st.mic && s.mic_ep;
-    s.base.playback = st.playback && s.spk_ep;
+    s.base.mic = st.mic && s.mic_ep && st.mic_format == lane.mic_format;
+    s.base.playback = st.playback && s.spk_ep && st.playback_format == lane.playback_format;
     s.base.mic_node = st.mic_node;
     s.client->ping();
     s.sender = std::thread([self] { self->send_loop(); });
@@ -488,9 +506,9 @@ AudioSession::Stats AudioSession::stats() const {
     st.mic_packets = s.mic_packets.load();
     st.mic_overflow = s.mic_overflow.load();
     st.playback_packets = s.playback_packets.load();
-    int64_t offset = 0, rtt = 0;
+    double offset = 0, rtt = 0;
     const bool synced = s.best_offset(&offset, &rtt);
-    if (synced) st.rtt_ms = double(rtt) / 1000.0;
+    if (synced) st.rtt_ms = rtt / 1000.0;
     if (s.have_host) {
         st.host_mic_buffer_ms = double(s.host.mic_buffer_us) / 1000.0;
         st.host_mic_underruns = s.host.mic_underruns;
@@ -499,7 +517,7 @@ AudioSession::Stats AudioSession::stats() const {
         if (!st.host_status.empty()) st.notes += (st.notes.empty() ? "host: " : "; host: ") + st.host_status;
         // The host's clock less the offset is this clock.
         if (synced && s.host.mic_valid) {
-            st.mic_latency_ms = double(int64_t(s.host.mic_out_us) - offset - int64_t(s.host.mic_capture_us)) / 1000.0;
+            st.mic_latency_ms = (double(s.host.mic_out_us) - offset - double(s.host.mic_capture_us)) / 1000.0;
         }
     }
     if (s.play) {
@@ -507,7 +525,7 @@ AudioSession::Stats AudioSession::stats() const {
         st.playback_buffer_ms = double(js.depth_frames) * 1000.0 / double(s.play->rate());
         st.playback_underruns = js.underruns;
         st.playback_dropped = js.dropped + js.overflow + (s.have_host ? s.host.playback_dropped : 0);
-        if (synced && js.valid) st.playback_latency_ms = double(js.out_us - (js.stamp_us - offset)) / 1000.0;
+        if (synced && js.valid) st.playback_latency_ms = (double(js.out_us) - (double(js.stamp_us) - offset)) / 1000.0;
     }
     return st;
 }

@@ -19,6 +19,7 @@ function(broremote_test name)
 endfunction()
 
 broremote_test(test_wire)
+broremote_test(test_hardening TIMEOUT 120)
 broremote_test(test_server)
 broremote_test(test_audio TIMEOUT 120)
 # Remoting through a hardware encoder, against ffmpeg (Linux; skipped, exit
@@ -58,8 +59,15 @@ if(TARGET broremote_api)
     else()
         add_test(NAME broremote_test_api COMMAND broremote_test_api)
         set_tests_properties(broremote_test_api PROPERTIES TIMEOUT 180)
+        add_test(NAME broremote_test_api_gc_stress COMMAND broremote_test_api)
+        set_tests_properties(broremote_test_api_gc_stress PROPERTIES
+            TIMEOUT 300
+            ENVIRONMENT "BRONZE_GC_STRESS=1;BRONZE_GC_POISON=1"
+        )
         if(WIN32)
             set_tests_properties(broremote_test_api PROPERTIES
+                ENVIRONMENT "PATH=$<TARGET_FILE_DIR:bronze_runtime_shared>;$<TARGET_FILE_DIR:broremote_test_api>;$ENV{PATH}")
+            set_property(TEST broremote_test_api_gc_stress APPEND PROPERTY
                 ENVIRONMENT "PATH=$<TARGET_FILE_DIR:bronze_runtime_shared>;$<TARGET_FILE_DIR:broremote_test_api>;$ENV{PATH}")
         endif()
     endif()

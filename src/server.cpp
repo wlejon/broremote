@@ -33,6 +33,10 @@ std::unique_ptr<Server> Server::create(const ServerConfig& cfg, std::string* err
     impl->path = broremote::socket_path(cfg.socket_name, err);
     if (impl->path.empty()) return nullptr;
     impl->loop = brolink::EventLoop::create(*impl);
+    if (!impl->loop) {
+        if (err) *err = "failed to create event loop";
+        return nullptr;
+    }
     impl->waker.loop = impl->loop.get();
     std::string lerr;
     bool in_use = false;
@@ -104,14 +108,23 @@ void merge_damage(Frame& next, const Frame& older) {
     }
     next.damage.insert(next.damage.end(), older.damage.begin(), older.damage.end());
     if (next.damage.size() <= kMaxDamageRects) return;
-    uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+    uint64_t x0 = UINT64_MAX, y0 = UINT64_MAX, x1 = 0, y1 = 0;
     for (const brovideo::Rect& r : next.damage) {
-        x0 = std::min(x0, r.x);
-        y0 = std::min(y0, r.y);
-        x1 = std::max(x1, r.x + r.width);
-        y1 = std::max(y1, r.y + r.height);
+        if (r.width == 0 || r.height == 0) continue;
+        x0 = std::min<uint64_t>(x0, r.x);
+        y0 = std::min<uint64_t>(y0, r.y);
+        x1 = std::max<uint64_t>(x1, uint64_t(r.x) + r.width);
+        y1 = std::max<uint64_t>(y1, uint64_t(r.y) + r.height);
     }
-    next.damage.assign(1, brovideo::Rect{x0, y0, x1 - x0, y1 - y0});
+    if (x0 >= x1 || y0 >= y1) {
+        next.damage.clear();
+        return;
+    }
+    const uint32_t bx = uint32_t(std::min<uint64_t>(x0, UINT32_MAX));
+    const uint32_t by = uint32_t(std::min<uint64_t>(y0, UINT32_MAX));
+    const uint32_t bw = uint32_t(std::min<uint64_t>(x1 - x0, UINT32_MAX));
+    const uint32_t bh = uint32_t(std::min<uint64_t>(y1 - y0, UINT32_MAX));
+    next.damage.assign(1, brovideo::Rect{bx, by, bw, bh});
 }
 
 }  // namespace

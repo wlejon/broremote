@@ -263,6 +263,12 @@ int main() {
     CHECK_EQ(run("(() => { try { vs.sendInput({kind: 'jump'}); return 'no' } catch (e) { return e instanceof "
                  "TypeError ? 'ok' : 'x' } })()"),
              std::string("ok"));
+    CHECK_EQ(run("(() => { try { vs.sendInput({kind: 'motion', x: 1e300, y: 0}); return 'no' } catch (e) { "
+                 "return e instanceof RangeError ? 'ok' : e.name } })()"),
+             std::string("ok"));
+    CHECK_EQ(run("(() => { try { vs.sendInput({kind: 'relative', x: NaN, y: 0}); return 'no' } catch (e) { "
+                 "return e instanceof TypeError ? 'ok' : e.name } })()"),
+             std::string("ok"));
     CHECK_EQ(run("vs.audio()"), std::string("?"));  // null: no audio lane
     {
         CursorState c;

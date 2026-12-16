@@ -40,7 +40,8 @@ void encode_pcm(const float* frames, uint32_t n, const Format& f, std::string& o
         }
     } else {
         for (size_t i = 0; i < samples; ++i) {
-            const float c = std::clamp(frames[i], -1.0f, 1.0f);
+            const float x = std::isfinite(frames[i]) ? frames[i] : 0.0f;
+            const float c = std::clamp(x, -1.0f, 1.0f);
             const auto v = int16_t(std::lrint(c * 32767.0f));
             *p++ = char(uint16_t(v) & 0xFF);
             *p++ = char(uint16_t(v) >> 8);
@@ -71,6 +72,7 @@ bool decode_pcm(const uint8_t* bytes, size_t size, const Format& f, std::vector<
 }
 
 void convert_channels(const float* in, uint32_t frames, uint32_t in_ch, float* out, uint32_t out_ch) {
+    if (frames == 0 || in_ch == 0 || out_ch == 0 || !in || !out) return;
     if (in_ch == out_ch) {
         std::memcpy(out, in, size_t(frames) * in_ch * sizeof(float));
         return;
@@ -140,7 +142,8 @@ uint32_t PcmRing::read(float* out, uint32_t n, int64_t* stamp_us) {
     const uint32_t k = std::min(n, available());
     advance_marks(r);
     if (stamp_us) {
-        *stamp_us = have_cur_ ? cur_.stamp_us + int64_t((r - cur_.pos) * 1000000ull / rate_) : 0;
+        const uint64_t delta_us = (r - cur_.pos) * 1000000ull / rate_;
+        *stamp_us = have_cur_ ? static_cast<int64_t>(static_cast<uint64_t>(cur_.stamp_us) + delta_us) : 0;
     }
     for (uint32_t done = 0; done < k;) {
         const uint32_t at = uint32_t((r + done) % capacity_);
@@ -162,15 +165,28 @@ void PcmRing::skip(uint32_t n) {
 // ---- JitterBuffer ---------------------------------------------------------------------------
 
 namespace {
-uint32_t ms_frames(uint32_t ms, uint32_t rate) { return uint32_t(uint64_t(ms) * rate / 1000); }
+constexpr uint32_t kMaxJitterMs = 60000;
+uint32_t clamp_max_ms(uint32_t target_ms, uint32_t max_ms) {
+    return std::min(kMaxJitterMs, std::max<uint32_t>({1u, max_ms, target_ms}));
+}
+uint32_t clamp_target_ms(uint32_t target_ms, uint32_t max_ms) {
+    return std::min(target_ms, clamp_max_ms(target_ms, max_ms));
+}
+uint32_t ms_frames(uint32_t ms, uint32_t rate) {
+    const uint64_t r = std::max<uint32_t>(1, rate);
+    return uint32_t(std::min<uint64_t>(uint64_t(ms) * r / 1000, UINT32_MAX / 4));
+}
 }  // namespace
 
 JitterBuffer::JitterBuffer(uint32_t channels, uint32_t rate, uint32_t target_ms, uint32_t max_ms)
     // A second of room: far beyond the bound, so a push only fails when the
     // consumer is not running at all.
-    : ring_(channels, rate, std::max(rate, ms_frames(max_ms, rate) * 2)),
-      target_(ms_frames(target_ms, rate)),
-      max_(std::max(ms_frames(max_ms, rate), ms_frames(target_ms, rate) + std::max<uint32_t>(1, rate / 100))) {}
+    : ring_(channels, rate,
+            std::max<uint32_t>(std::max<uint32_t>(1, rate),
+                               ms_frames(clamp_max_ms(target_ms, max_ms), rate) * 2 + std::max<uint32_t>(1, rate / 100))),
+      target_(ms_frames(clamp_target_ms(target_ms, max_ms), rate)),
+      max_(std::max(ms_frames(clamp_max_ms(target_ms, max_ms), rate),
+                    ms_frames(clamp_target_ms(target_ms, max_ms), rate) + std::max<uint32_t>(1, rate / 100))) {}
 
 void JitterBuffer::push(const float* frames, uint32_t n, int64_t stamp_us) {
     if (!ring_.write(frames, n, stamp_us)) overflow_.fetch_add(n, std::memory_order_relaxed);
@@ -203,10 +219,10 @@ void JitterBuffer::pull(float* out, uint32_t n, int64_t out_us) {
     if (k > 0) played_.fetch_add(k, std::memory_order_relaxed);
     if (k > 0 && stamp != 0) {
         const uint64_t s = pair_seq_.load(std::memory_order_relaxed);
-        pair_seq_.store(s + 1, std::memory_order_release);  // odd: writing
-        pair_stamp_.store(stamp, std::memory_order_relaxed);
-        pair_out_.store(out_us, std::memory_order_relaxed);
-        pair_seq_.store(s + 2, std::memory_order_release);
+        pair_seq_.store(s + 1, std::memory_order_seq_cst);  // odd: writing
+        pair_stamp_.store(stamp, std::memory_order_release);
+        pair_out_.store(out_us, std::memory_order_release);
+        pair_seq_.store(s + 2, std::memory_order_seq_cst);
     }
     depth_.store(ring_.available(), std::memory_order_relaxed);
 }
@@ -219,13 +235,12 @@ JitterBuffer::Stats JitterBuffer::stats() const {
     s.overflow = overflow_.load(std::memory_order_relaxed);
     s.depth_frames = depth_.load(std::memory_order_relaxed);
     for (int tries = 0; tries < 64; ++tries) {
-        const uint64_t a = pair_seq_.load(std::memory_order_acquire);
+        const uint64_t a = pair_seq_.load(std::memory_order_seq_cst);
         if (a == 0) break;
         if (a & 1) continue;
-        const int64_t stamp = pair_stamp_.load(std::memory_order_relaxed);
-        const int64_t out = pair_out_.load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (pair_seq_.load(std::memory_order_relaxed) != a) continue;
+        const int64_t stamp = pair_stamp_.load(std::memory_order_acquire);
+        const int64_t out = pair_out_.load(std::memory_order_acquire);
+        if (pair_seq_.load(std::memory_order_seq_cst) != a) continue;
         s.valid = true;
         s.stamp_us = stamp;
         s.out_us = out;
@@ -238,7 +253,7 @@ JitterBuffer::Stats JitterBuffer::stats() const {
 
 ToneAnalysis analyze(const float* frames, size_t n, uint32_t channels, uint32_t rate) {
     ToneAnalysis a;
-    if (n == 0 || channels == 0 || rate == 0) return a;
+    if (!frames || n == 0 || channels == 0 || rate == 0) return a;
     // Accumulated in locals: MSVC 19.4x /O2 lost the peak when it was
     // reduced straight into a.peak (the early return below then fired).
     double sum = 0, peak = 0;
@@ -275,6 +290,7 @@ ToneAnalysis analyze(const float* frames, size_t n, uint32_t channels, uint32_t 
 }
 
 size_t first_onset(const float* frames, size_t n, uint32_t channels, float threshold) {
+    if (!frames || channels == 0) return SIZE_MAX;
     for (size_t i = 0; i < n; ++i) {
         if (std::abs(frames[i * channels]) >= threshold) return i;
     }
@@ -308,10 +324,17 @@ bool read_wav(const std::string& path, WavData& out, std::string* err) {
     };
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return fail("cannot open");
+    constexpr size_t kMaxWavBytes = 256u << 20;
     std::vector<uint8_t> d;
     uint8_t chunk[65536];
     size_t got;
-    while ((got = std::fread(chunk, 1, sizeof chunk, f)) > 0) d.insert(d.end(), chunk, chunk + got);
+    while ((got = std::fread(chunk, 1, sizeof chunk, f)) > 0) {
+        if (got > kMaxWavBytes - d.size()) {
+            std::fclose(f);
+            return fail("WAV file exceeds 256 MiB limit");
+        }
+        d.insert(d.end(), chunk, chunk + got);
+    }
     std::fclose(f);
     if (d.size() < 12 || std::memcmp(d.data(), "RIFF", 4) || std::memcmp(d.data() + 8, "WAVE", 4)) {
         return fail("not a RIFF/WAVE file");
@@ -340,9 +363,13 @@ bool read_wav(const std::string& path, WavData& out, std::string* err) {
             data = &d[body];
             data_size = size;
         }
-        at = body + size + (size & 1);
+        const size_t step = size_t(size) + size_t(size & 1u);
+        if (step > d.size() - body) break;
+        at = body + step;
     }
-    if (!data || !ch || !rate) return fail("no fmt or data chunk");
+    if (!data || ch < 1 || ch > kMaxChannels || rate < kMinRate || rate > kMaxRate) {
+        return fail("invalid or missing fmt/data chunk");
+    }
     const bool is_float = fmt_tag == 3 && bits == 32;
     const bool is_pcm = fmt_tag == 1 && (bits == 16 || bits == 24 || bits == 32);
     if (!is_float && !is_pcm) return fail("only PCM 16/24/32-bit and float32 WAV are read");
@@ -357,6 +384,7 @@ bool read_wav(const std::string& path, WavData& out, std::string* err) {
         if (is_float) {
             const uint32_t b = le32(p);
             std::memcpy(&v, &b, 4);
+            if (!std::isfinite(v)) v = 0.0f;
         } else if (bits == 16) {
             v = float(int16_t(le16(p))) / 32768.0f;
         } else if (bits == 24) {

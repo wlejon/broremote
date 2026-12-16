@@ -146,9 +146,8 @@ int main() {
         std::printf("   %s\n", err.c_str());
         return check::finish();
     }
-    Feeder feeder(*server);
-
     {
+        Feeder feeder(*server);
         Waker waker;
         ViewerSession session([&waker] { waker.wake(); });
         ViewerOptions o;

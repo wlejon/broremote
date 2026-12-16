@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -434,11 +435,19 @@ InputEvent inputFrom(Value evIn) {
         }
         return static_cast<int32_t>(v);
     };
+    auto f32 = [&](const char* key) -> float {
+        double v = num(key);
+        constexpr double kMaxF = static_cast<double>(std::numeric_limits<float>::max());
+        if (v < -kMaxF || v > kMaxF) {
+            ev::throwRangeError(std::string("sendInput: ") + key + " out of float range");
+        }
+        return static_cast<float>(v);
+    };
     auto pressed = [&] { return boolOpt(obj.get(), "pressed", true); };
     if (kind == "key") return InputEvent::key(u32("code"), pressed());
     if (kind == "button") return InputEvent::button(u32("code"), pressed());
-    if (kind == "motion") return InputEvent::motion(float(num("x")), float(num("y")));
-    if (kind == "relative") return InputEvent::relative(float(num("x")), float(num("y")));
+    if (kind == "motion") return InputEvent::motion(f32("x"), f32("y"));
+    if (kind == "relative") return InputEvent::relative(f32("x"), f32("y"));
     if (kind == "wheel") return InputEvent::wheel(i32("x"), i32("y"));
     ev::throwTypeError("sendInput: kind is 'key', 'button', 'motion', 'relative' or 'wheel'");
 }

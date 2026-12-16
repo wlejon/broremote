@@ -163,6 +163,8 @@ public:
                 p.keyframe = v.keyframe;
                 p.pts_ns = v.pts_ns;
                 packets_.push_back(std::move(p));
+                is_real_.push_back(v.timing.valid);
+                if (v.timing.valid) ++real_count_;
                 c = client_;
             }
             if (c) c->ack(v.frame_id);
@@ -182,8 +184,12 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         return packets_.size();
     }
+    size_t real_count() {
+        std::lock_guard<std::mutex> lk(m_);
+        return real_count_;
+    }
     // Closes the client and returns what it received.
-    std::vector<EncodedPacket> finish(std::vector<StreamConfig>* configs) {
+    std::vector<EncodedPacket> finish(std::vector<StreamConfig>* configs, std::vector<bool>* is_real = nullptr) {
         {
             std::lock_guard<std::mutex> lk(m_);
             client_ = nullptr;
@@ -191,12 +197,15 @@ public:
         owned_.reset();
         std::lock_guard<std::mutex> lk(m_);
         if (configs) *configs = configs_;
+        if (is_real) *is_real = is_real_;
         return std::move(packets_);
     }
 
 private:
     std::mutex m_;
     std::vector<EncodedPacket> packets_;
+    std::vector<bool> is_real_;
+    size_t real_count_ = 0;
     std::vector<StreamConfig> configs_;
     Client* client_ = nullptr;
     std::unique_ptr<Client> owned_;
@@ -247,24 +256,39 @@ void test_server(Codec codec) {
         f.height = h;
         f.cpu = pool[n].data();
         server->submit(f, [&] { ++releases; });
-        WAIT(rx.count() == n + 1, 5000);
+        WAIT(rx.real_count() >= n + 1, 5000);
     }
     CHECK_EQ(releases.load(), int(n_frames));
     std::vector<StreamConfig> configs;
-    auto pkts = rx.finish(&configs);
+    std::vector<bool> is_real;
+    auto pkts = rx.finish(&configs, &is_real);
     server.reset();
     CHECK_EQ(configs.size(), size_t(1));
-    CHECK_EQ(pkts.size(), size_t(n_frames));
-    if (pkts.size() != n_frames) return;
+    CHECK(pkts.size() >= size_t(n_frames));
+    if (pkts.size() < n_frames || is_real.size() != pkts.size()) return;
     CHECK(pkts[0].keyframe);
-    CHECK(pkts[30].keyframe);
-    std::vector<uint64_t> source(n_frames);
-    for (uint32_t i = 0; i < n_frames; ++i) source[i] = i;
+    // Map each received packet (host-submitted frames and between-frame repeats)
+    // back to the source pattern index it encoded.
+    std::vector<uint64_t> source;
+    source.reserve(pkts.size());
+    uint64_t next_real = 0;
+    bool saw_mid_keyframe = false;
+    for (size_t i = 0; i < pkts.size(); ++i) {
+        if (is_real[i]) {
+            source.push_back(next_real++);
+        } else {
+            source.push_back(next_real > 0 ? next_real - 1 : 0);
+        }
+        if (i > 0 && pkts[i].keyframe && source.back() >= 29) saw_mid_keyframe = true;
+    }
+    CHECK_EQ(next_real, uint64_t(n_frames));
+    CHECK(saw_mid_keyframe);
     const std::string name = std::string(codec_name(codec)) + "-server";
     verify_stream(codec, pkts, source, w, h, name);
     if (!g_ffmpeg) return;
     const auto counters = decoded_counters(codec, name, w, h);
-    for (size_t i = 0; i < counters.size(); ++i) CHECK_EQ(counters[i], int64_t(i));
+    CHECK_EQ(counters.size(), source.size());
+    for (size_t i = 0; i < std::min(counters.size(), source.size()); ++i) CHECK_EQ(counters[i], int64_t(source[i]));
 }
 
 // Stop serve-test the way a user would (SIGTERM: it shuts its server down and
@@ -339,7 +363,7 @@ void test_serve_test(Codec codec, const std::string& cli) {
     std::vector<uint64_t> source;
     bool rising = true;
     for (size_t i = 0; i < counters.size(); ++i) {
-        rising = rising && counters[i] >= 0 && (i == 0 || counters[i] > counters[i - 1]);
+        rising = rising && counters[i] >= 0 && (i == 0 || counters[i] >= counters[i - 1]);
         source.push_back(uint64_t(std::max<int64_t>(0, counters[i])));
     }
     CHECK(rising);

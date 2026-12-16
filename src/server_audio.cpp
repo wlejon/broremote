@@ -166,7 +166,7 @@ void Server::Impl::start_audio(ClientConn& c, const AudioStartMsg& s) {
         spec.source = audio::Source::Monitor;
         spec.rate = f.rate;
         spec.channels = f.channels;
-        spec.period_frames = std::max<uint32_t>(1, f.rate * cfg.audio.period_ms / 1000);
+        spec.period_frames = std::max<uint32_t>(1, uint32_t(uint64_t(f.rate) * cfg.audio.period_ms / 1000));
         spec.name = "broremote.desktop." + session;
         Impl* self = this;
         std::string err;
@@ -193,7 +193,7 @@ void Server::Impl::start_audio(ClientConn& c, const AudioStartMsg& s) {
         spec.sink = audio::Sink::VirtualMic;
         spec.rate = f.rate;
         spec.channels = f.channels;
-        spec.period_frames = std::max<uint32_t>(1, f.rate * cfg.audio.period_ms / 1000);
+        spec.period_frames = std::max<uint32_t>(1, uint32_t(uint64_t(f.rate) * cfg.audio.period_ms / 1000));
         spec.name = "broremote.mic." + node_token(p.source) + "." + run_token() + "." + session;
         spec.description = "broremote: " + p.source + " mic";
         spec.make_default = cfg.audio.mic_as_default;
@@ -242,7 +242,7 @@ void Server::Impl::pump_audio(AudioPeer& p, Clock::time_point now) {
     if (!c || c->dead || c->closing || c->closed) return;
     if (p.down) {
         const audio::Format& f = p.started.playback_format;
-        const uint32_t max_frames = f.rate * kMaxPacketMs / 1000;
+        const uint32_t max_frames = std::max<uint32_t>(1, uint32_t(uint64_t(f.rate) * kMaxPacketMs / 1000));
         p.scratch.resize(size_t(max_frames) * f.channels);
         while (uint32_t avail = p.down->available()) {
             const uint32_t n = std::min(avail, max_frames);
@@ -262,7 +262,7 @@ void Server::Impl::pump_audio(AudioPeer& p, Clock::time_point now) {
         sm.mic_valid = js.valid;
         sm.mic_capture_us = uint64_t(js.stamp_us);
         sm.mic_out_us = uint64_t(js.out_us);
-        sm.mic_buffer_us = uint32_t(uint64_t(js.depth_frames) * 1000000 / p.mic->rate());
+        sm.mic_buffer_us = uint32_t(std::min<uint64_t>(uint64_t(js.depth_frames) * 1000000ull / p.mic->rate(), UINT32_MAX));
         sm.mic_underruns = js.underruns;
         sm.mic_dropped_frames = js.dropped + js.overflow;
         sm.playback_dropped = p.down_dropped;

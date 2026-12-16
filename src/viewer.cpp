@@ -597,7 +597,6 @@ void ViewerSession::decode_one(Item& item, Client& client) {
     if (v.keyframe) keyframe_requested_ = false;
     const auto t0 = Clock::now();
     const bool ok = decoder_->decode(v.data, work_, &err);
-    const auto t1 = Clock::now();
     // Ack whatever happened: an unacked frame holds the server's window shut.
     client.ack(v.frame_id);
     if (!ok) {

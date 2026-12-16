@@ -21,6 +21,7 @@
 
 #include "broremote/protocol.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -75,8 +76,8 @@ int64_t read_marker(const DecodedFrame& picture);
 
 class LatencyTracker {
 public:
-    void set_probing(bool on) { probing_ = on; }
-    [[nodiscard]] bool probing() const { return probing_; }
+    void set_probing(bool on) { probing_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] bool probing() const { return probing_.load(std::memory_order_relaxed); }
 
     void on_pong(Clock::time_point sent, Clock::time_point received, uint64_t server_us);
     void on_video(const VideoPacket& v, Clock::time_point received);
@@ -122,7 +123,7 @@ private:
     [[nodiscard]] double rtt_locked() const;
 
     mutable std::mutex m_;
-    bool probing_ = false;
+    std::atomic<bool> probing_{false};
     struct Sample {
         double rtt_us;
         double offset_us;  // server clock - this clock, both in microseconds
